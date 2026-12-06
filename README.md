@@ -1,22 +1,24 @@
 # 学习通作业抓取器
 
-> 独立小工具：输入学习通账号密码 → 自动登录 → 拉收件箱 → 导出作业 JSON。
+> 独立小工具：登录学习通 → 读课程列表 → 逐课程打开「作业」页 → 导出作业 JSON（含提交状态）。
 > 纯 HTTP 接口，无需浏览器、无需手动导出 cookie。
 
 ## 目录
 
 ```
 chaoxing-assignments/
-├── fetch_assignments.py     # 全部逻辑（单文件）
+├── fetch_assignments.py     # 主脚本（单文件，课程列表页路径）
+├── scan_course.py           # 早期原型：知识点卡片路径（仅作参考）
 ├── requirements.txt
 ├── README.md
+├── NOTES.md                 # 接口 / 踩坑笔记
 └── output/                  # 默认输出目录
     └── assignments.json     # 最近一次抓取结果（git 忽略即可，含作业链接）
 ```
 
 ## 使用说明
 
-单文件脚本：**账号密码 → 登录学习通 → 拉收件箱 → 过滤出作业 → 存 JSON**。纯接口，无浏览器。
+单文件脚本：**登录 → 课程列表 → 按名字挑课程 → 读每门课的作业列表 → 存 JSON**。
 
 ### 安装
 ```bash
@@ -26,15 +28,21 @@ pip install requests cryptography
 ### 运行
 
 ```bash
-# 交互式（会提示输入账号、密码不回显）
-python3 fetch_assignments.py
+# 扫码登录（推荐）：不传 --courses 时用脚本内置的 6 门课程名
+python3 fetch_assignments.py --qr
 
-# 一行命令（默认写 output/assignments.json）
+# 只抓指定的几门（逗号分隔课程名，按名字匹配，不写死 id）
+python3 fetch_assignments.py --qr --courses "人工智能通识I,线性代数,程序设计基础"
+
+# 抓账号下全部课程
+python3 fetch_assignments.py --qr --courses all
+
+# 账号密码登录
 python3 fetch_assignments.py -u 你的手机号 -p '你的密码'
-
-# 额外标注提交状态（每条作业多请求一次作业页）
-python3 fetch_assignments.py -u 手机号 -p 密码 --with-status
 ```
+
+`--courses` 用逗号分隔课程名：**精确匹配优先，找不到再按包含匹配**；不填 = 内置默认 6 门（专业课 + 数学 + 思政），`--courses all` = 全部课程。
+脚本会先把所有课程名打印出来，再按名字过滤。
 
 参数：
 
@@ -43,39 +51,72 @@ python3 fetch_assignments.py -u 手机号 -p 密码 --with-status
 | `-u/--user` | 手机号/超星号，不填则交互输入 |
 | `-p/--passwd` | 密码，不填则 `getpass` 隐藏输入 |
 | `-f/--fid` | 学校 fid，默认 `200`（南信大）。取登录页 URL 里的 `fid=` |
+| `--courses` | 逗号分隔的课程名；不填 = 内置默认 6 门，`all` = 全部课程 |
 | `-o/--out` | 输出 JSON，默认 `output/assignments.json` |
-| `--with-status` | 额外判定 `todo/done/pending`，会多发 N 个请求 |
-| `--keep-notices` | 在 meta 里记录原始通知条数 |
+| `--qr` | 扫码登录（不需要密码） |
+| `--qr-timeout` | 扫码等待秒数，默认 180 |
+| `--qr-dir` | 二维码存放目录，默认 `output/qr` |
+| `--no-status` | 兼容旧参数：本路径状态直接来自列表页，开关无效 |
+
+### 抓取链路（纯接口）
+
+| 步骤 | 请求 | 说明 |
+|---|---|---|
+| 1 | `GET https://i.chaoxing.com/base` | 从 HTML 里取 `visit/interaction?s=<token>` |
+| 2 | `GET` 上面的 interaction URL | 建立 mooc2-ans 会话 |
+| 3 | `POST https://mooc2-ans.chaoxing.com/mooc2-ans/visit/courselistdata` | form: `courseType=1&pageHeader=0&fid=200…`，返回全部课程卡 |
+| 4 | 逐课程 `GET https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=…&clazzid=…&cpi=…&pageHeader=8` | 302 到课程页；从 hidden 字段取 `workEnc`（作业列表 enc） |
+| 5 | `GET https://mooc1.chaoxing.com/mooc2/work/list?courseId=…&classId=…&cpi=…&ut=s&t=…&stuenc=…&enc=<workEnc>` | 服务端渲染的作业列表，直接解析 |
+
+要点：
+
+- 作业列表的 `enc`（= 课程页 hidden 字段 `workEnc`）**必填**：缺了会返回「提示」错误页；`ut/t/stuenc` 可省。
+- `pageHeader=8` 是课程页的「作业」tab。
+- `enc` 按课程稳定，同一门课多次请求可复用。
 
 ### 输出结构
 
 ```json
 {
   "meta": {
-    "fetchedAt": "2026-12-06T16:32:42",
+    "fetchedAt": "2026-12-06T18:40:00",
     "account": "181****57",
+    "loginMethod": "qr",
     "fid": "200",
-    "noticeCount": 20,
-    "assignmentCount": 9,
-    "withStatus": true
+    "courseCount": 15,
+    "scannedCourses": [{"name": "人工智能通识I", "workCount": 9}],
+    "workCount": 9
   },
+  "courses": [
+    {
+      "course": "人工智能通识I",
+      "courseId": "265819908",
+      "clazzId": "154434405",
+      "works": [
+        {
+          "workId": "59067715",
+          "title": "作业8（第六章 机器学习 作业）",
+          "statusRaw": "已完成",
+          "status": "done",
+          "remaining": "剩余53小时25分钟",
+          "deadlineEstimate": "2026-12-09 00:05",
+          "url": "https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?courseId=…"
+        }
+      ]
+    }
+  ],
   "assignments": [
     {
-      "workId": "59223862",
-      "course": "思想道德与法治",
-      "title": "课程作业2026-2027第一次",
-      "startAt": "2026-12-05 13:00",
-      "deadline": "2026-12-12 13:00",
-      "url": "https://mooc1-api.chaoxing.com/examApi/intoexamorwork?taskrefId=59223862&…",
-      "courseId": "267460784",
-      "clazzId": "155647893",
-      "publishAt": "2026-12-05 13:00:03",
-      "sender": "学习通知",
-      "noticeId": "$CACG$c070246a-…",
-      "expired": false,
-      "status": "todo",
-      "score": "",
-      "viewUrl": "https://mooc1-api.chaoxing.com/mooc-ans/mooc2/work/dowork?…"
+      "workId": "59067715",
+      "title": "作业8（第六章 机器学习 作业）",
+      "statusRaw": "已完成",
+      "status": "done",
+      "remaining": "剩余53小时25分钟",
+      "deadlineEstimate": "2026-12-09 00:05",
+      "url": "https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?courseId=…",
+      "course": "人工智能通识I",
+      "courseId": "265819908",
+      "clazzId": "154434405"
     }
   ]
 }
@@ -85,33 +126,34 @@ python3 fetch_assignments.py -u 手机号 -p 密码 --with-status
 
 | 字段 | 含义 |
 |---|---|
-| `workId` | 作业 id（= `examOrWorkId`），**唯一键**，用于去重 |
-| `course/title` | 课程名、作业名（来自通知正文「课程名称/作业名称」） |
-| `deadline` | 通知正文「结束时间」；提醒类通知没有此字段则为 `""` |
-| `url` | 作业入口（`examApi/intoexamorwork`，带 enc） |
-| `courseId/clazzId` | 课程与班级 id，用于后续拼课程内页面 |
-| `expired` | `deadline` 早于今天 |
-| `status` | `todo` 未交 / `done` 已交 / `pending` 已交待批阅 / `unknown` 未判定 |
-| `score` | 抓到的分数（仅 `--with-status`） |
-| `viewUrl` | 跟随 302 后真实落地页 |
+| `workId` | 作业 id，唯一键 |
+| `title` | 作业名（列表页标题） |
+| `statusRaw` | 页面原文：`已完成` / `未交` / `待批阅` / `未开始` |
+| `status` | 归一化：`done` / `todo` / `pending` / `expired` / `unknown`（`expired` = 逾期，单独分组） |
+| `remaining` | 页面上的倒计时原文，如「剩余53小时25分钟」，无则 `""` |
+| `deadlineEstimate` | 由倒计时换算的截止时间（精确到分钟，仅供参考） |
+| `expired` | 是否已过截止时间（`未交` 且无倒计时，或页面写「已过期」时为 `true`） |
+| `url` | 作业入口（`mooc-ans/mooc2/work/task?…`，带 enc） |
 
 ### 已知行为
-- 收件箱每页 20 条，脚本自动翻页到 `lastPage`。
-- **只抓收件箱**（老师发的通知/私信转通知）。课程内直接布置的作业如果没发通知，不会出现在这里。
-- 通知正文里的时间有时不带秒（`2026-12-12 13:00`），正则已兼容。
-- 同一作业可能有多条通知（发布 + 到期提醒），按 `workId` 去重、保留 `deadline` 最晚的一条。
-- 签到卡 / 公告卡在 `attachmentType=25` 里混着，用正文是否含「作业名称：」过滤掉。
-- IM「消息」页的卡片点不进去（前端没绑定 click），所以走 `notice` 接口是对的。
+- 课程列表接口返回**全部修读中课程**（含已结束的），脚本照单全收，`--courses` 过滤。
+- 作业列表页一次渲染全部作业，无分页。
+- 页面显示「暂无作业」的课程：`works` 为空数组，不报错。
+- 提交状态直接来自列表页每行的 `已完成 / 未交 / 待批阅 / 未开始`，不需要再逐条请求作业页。
+- 平台对**已过截止时间**的作业不再渲染倒计时（连 `.time` 节点都没有）。脚本据此把「`未交` + 无倒计时」判定为逾期：`status=expired`、终端归入「已逾期」分组并打 `❗已逾期`；「`未开始`」无倒计时不算逾期。
+- 本路径**不抓分数**：列表页没有分数。需要分数时再单独进作业页抓 `resultNum`（旧 `resolve_status()` 仍保留在脚本里）。
 
-## 状态与分数的判定口径（重要）
+## 提交状态与分数（口径）
 
-- 状态来自作业页的跳转路径：
-  - `/mooc2/work/dowork` → `todo`（未完成）
-  - `/mooc2/work/view` → 已提交，再看有没有出分
-- 分数**只认**页面里的 `<span class="resultNum"><i>98.1</i>分</span>`。
-  正文里的「一. 单选题（共52题，100分）」是**题型满分**，不是得分——早期版本误用它，会把 98.1 显示成 100、把 97.5 显示成 87.5。
-- 没有 `resultNum` 的已交作业（主观题待批阅、或尚未出分）分数留空，不要再猜。
-- 「本次作业以最高分数为最终成绩」：重做不会覆盖已得的高分。
+- 列表页每行的状态文案是权威来源：
+  - `已完成` → `done`
+  - `待批阅` → `pending`
+  - `未交` / `未开始` → `todo`
+  - `已过期` / `已结束` → `expired`（逾期是独立状态，不混入「未交」）
+- 认不出的文案 → `unknown`，不猜。
+- 逾期是脚本推断的独立状态：列表页对截止后的作业不再渲染倒计时，「`未交` + 无倒计时」⇒ `expired`；JSON 里同时保留 `statusRaw: "未交"` 与 `url`，方便点进去核对。
+- 分数只认作业页里的 `<span class="resultNum"><i>98.1</i>分</span>`；
+  正文「一. 单选题（共52题，100分）」是题型满分，**不是**得分。
 
 ## 扫码登录（推荐）
 
@@ -150,6 +192,6 @@ python3 fetch_assignments.py --qr
 
 ## 已知限制
 
-- 收件箱分页参数是 `lastValue`（值是上一页的 `lastGetId`），用错参数会永远停在第一页 20 条。
-  详见 [NOTES.md](NOTES.md) 第 2 节。
-- 只覆盖「老师发过作业通知」的作业；没发通知的课程级作业，课程侧也补不到（见 NOTES.md 第 6 节）。
+- 课程列表接口依赖 `i.chaoxing.com/base` 里的 `interaction?s=` 临时 token；脚本每次运行都先 GET base 重新取，token 过期也不影响。
+- 课程页结构若改版（hidden 字段改名），`fetch_course_works()` 会返回 `error` 并在 meta 的 `scannedCourses` 里标出，不会静默丢数据。
+- 收件箱路径（`fetch_notices` / `parse_assignments` / `resolve_status`）已不参与主流程，仅作为旧代码保留；其 `lastValue` 分页坑见 [NOTES.md](NOTES.md) 第 2 节。

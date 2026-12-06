@@ -8,15 +8,15 @@ fetch_assignments.py —— 学习通作业抓取器（单文件 / 纯接口 / �
     A. 账号密码 ──AES──> passport2.chaoxing.com/fanyalogin
     B. 扫码     ──/refreshQRCode → /createqr → 轮询 /getauthstatus/v2
   拿到 cookie ──>
-  notice.chaoxing.com/mobile/notice/getNoticeList（分页）──>
-  过滤 attachmentType=25 且含「作业名称：」──> 去重合并 ──> 落盘 JSON
+  i.chaoxing.com/base → 课程列表接口（/mooc2-ans/visit/courselistdata）取全部课程名 ──>
+  按 --courses 给的名字匹配课程（不硬编码课程 id）──>
+  逐课程：stucoursemiddle?...&pageHeader=8（作业 tab）拿到 workEnc ──>
+  mooc2/work/list 解析作业行（标题 / 状态 / 剩余时间）──> 落盘 JSON
 
 用法：
-  python3 fetch_assignments.py                      # 交互式输入账号密码
-  python3 fetch_assignments.py -u 手机号 -p 密码 -f 200 -o assignments.json
-  python3 fetch_assignments.py --qr                 # 扫码登录（不需要密码，学习通 App 扫二维码）
-  python3 fetch_assignments.py --qr --qr-timeout 300
-  python3 fetch_assignments.py --no-status          # 只列作业，不判定提交状态
+  python3 fetch_assignments.py -u 手机号 -p 密码 --courses "人工智能通识I,线性代数,程序设计基础"
+  python3 fetch_assignments.py --qr --courses "高等数学Ⅰ（1）,思想道德与法治,形势与政策（1）"
+  python3 fetch_assignments.py --qr                 # 不传 --courses = 内置默认 6 门；--courses all = 全部课程
 
 依赖：requests、cryptography
   pip install requests cryptography
@@ -31,7 +31,8 @@ import re
 import shutil
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
+from html import unescape
 from pathlib import Path
 
 import requests
@@ -353,23 +354,220 @@ def resolve_status(s: requests.Session, work_url: str, retries: int = 3) -> dict
     return {"status": "unknown", "score": None, "viewUrl": None, "error": last_err or "unknown"}
 
 
+# ─────────────────── 课程列表页路径（作业列表页直出） ───────────────────
+STU_BASE = "https://i.chaoxing.com/base"
+COURSE_LIST_API = "https://mooc2-ans.chaoxing.com/mooc2-ans/visit/courselistdata"
+COURSE_MIDDLE = "https://mooc1.chaoxing.com/visit/stucoursemiddle"
+COURSE_PAGE_HEADER = "8"           # 课程页的「作业」tab（站点固定枚举，实测四门课一致）
+
+# 列表页「状态」文案 → 内部状态
+STATUS_MAP = {
+    "已完成": "done",
+    "待批阅": "pending",
+    "未交": "todo",
+    "未开始": "todo",
+    "已过期": "expired",   # 逾期是独立状态，不混在「未交」里
+    "已结束": "expired",
+}
+
+# 默认要抓的课程名（不写死课程 id；--courses 覆盖，传 all 表示全部课程）
+DEFAULT_COURSES = [
+    "人工智能通识I",
+    "线性代数",
+    "程序设计基础",
+    "高等数学Ⅰ（1）",
+    "思想道德与法治",
+    "形势与政策（1）",
+]
+
+# 作业行：<li onclick="goTask(this);" data="...任务页..."> ... </li>
+WORK_LI_RE = re.compile(r'(<li\b[^>]*\bonclick="goTask\(this\);"[^>]*>)(.*?)</li>', re.S)
+WORK_DATA_RE = re.compile(r'\bdata="([^"]+)"')
+HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _text(fragment: str) -> str:
+    return unescape(HTML_TAG_RE.sub("", fragment)).strip()
+
+
+def parse_courses(html: str) -> list:
+    """解析 courseListData 返回的课程卡：courseId / clazzId / cpi / name。"""
+    out, seen = [], set()
+    for chunk in re.split(r'(?=<div class="course clearfix)', html):
+        cid = re.search(r'id="c_(\d+)"', chunk)
+        if not cid:
+            continue
+        clz = re.search(r'class="clazzId"[^>]*value="(\d+)"', chunk)
+        cpi = re.search(r'class="curPersonId"[^>]*value="(\d+)"', chunk)
+        name = re.search(r'class="course-name[^"]*"[^>]*title="([^"]*)"', chunk)
+        key = (cid.group(1), clz.group(1) if clz else "")
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({
+            "courseId": key[0],
+            "clazzId": key[1],
+            "cpi": cpi.group(1) if cpi else "",
+            "name": unescape(name.group(1)).strip() if name else "",
+        })
+    return out
+
+
+def fetch_courses(s: requests.Session, fid: str) -> list:
+    """个人空间 → 交互页 → 课程列表接口，返回全部课程（按页面顺序）。"""
+    base = s.get(STU_BASE, timeout=30)
+    base.raise_for_status()
+    m = re.search(r"https://mooc2-ans\.chaoxing\.com/visit/interaction\?s=[0-9a-zA-Z]+", base.text)
+    interaction = m.group(0) if m else ""
+    if interaction:
+        s.get(interaction, timeout=30)      # 先访问一次，确保会话状态与 Referer
+    headers = {"X-Requested-With": "XMLHttpRequest", "Referer": interaction or STU_BASE}
+    data = {
+        "courseType": "1", "courseFolderId": "", "query": "", "pageHeader": "0",
+        "single": "", "superstarClass": "", "isFirefly": "0",
+        "courseLevelLabelId": "0", "fid": str(fid), "from": "",
+    }
+    r = s.post(COURSE_LIST_API, data=data, headers=headers, timeout=30)
+    r.raise_for_status()
+    return parse_courses(r.text)
+
+
+def match_courses(courses: list, wanted: list):
+    """按课程名匹配：精确优先，找不到再按包含匹配。返回 (命中课程, 未找到的名字)。
+
+    wanted 为空 = 全部课程。
+    """
+    if not wanted:
+        return list(courses), []
+    picked, seen, missing = [], set(), []
+    for w in wanted:
+        w = w.strip()
+        if not w:
+            continue
+        hits = [c for c in courses if c["name"] == w]
+        if not hits:
+            hits = [c for c in courses if w in c["name"] or c["name"] in w]
+        if not hits:
+            missing.append(w)
+            continue
+        for c in hits:
+            key = (c["courseId"], c["clazzId"])
+            if key not in seen:
+                seen.add(key)
+                picked.append(c)
+    return picked, missing
+
+
+def fetch_course_page(s: requests.Session, course: dict) -> str:
+    """进入课程页（作业 tab），返回 302 之后的最终 HTML。"""
+    url = (f"{COURSE_MIDDLE}?courseid={course['courseId']}&clazzid={course['clazzId']}"
+           f"&cpi={course['cpi']}&ismooc2=1&v=2&pageHeader={COURSE_PAGE_HEADER}")
+    r = s.get(url, timeout=30)
+    r.raise_for_status()
+    return r.text
+
+
+def parse_course_context(html: str) -> dict:
+    """课程页 hidden 字段：courseid/clazzid/cpi/enc/workEnc/t/domain + 课程名。"""
+    def field(key: str) -> str:
+        m = re.search(r'id="%s"[^>]*value="([^"]*)"' % re.escape(key), html)
+        return m.group(1) if m else ""
+
+    name = re.search(r'<dd[^>]*class="[^"]*textHidden[^"]*"[^>]*title="([^"]+)"', html)
+    return {
+        "courseId": field("courseid"),
+        "clazzId": field("clazzid"),
+        "cpi": field("cpi"),
+        "stuEnc": field("enc"),
+        "workEnc": field("workEnc"),
+        "t": field("t"),
+        "domain": field("moocDomainName") or "https://mooc1.chaoxing.com",
+        "name": unescape(name.group(1)).strip() if name else "",
+    }
+
+
+def remaining_to_deadline(text: str, now: datetime = None) -> str:
+    """「剩余3天4小时5分钟」→ 绝对时间（精确到分钟）；解析不出返回空串。"""
+    m = re.search(r"剩余\s*(?:(\d+)\s*天)?\s*(?:(\d+)\s*小时)?\s*(?:(\d+)\s*分钟)?", text)
+    if not m or not any(m.groups()):
+        return ""
+    days, hours, minutes = (int(x) if x else 0 for x in m.groups())
+    now = now or datetime.now()
+    return (now + timedelta(days=days, hours=hours, minutes=minutes)).strftime("%Y-%m-%d %H:%M")
+
+
+def parse_work_list(html: str) -> list:
+    """解析作业列表页：workId / 标题 / 状态 / 剩余时间 / 任务链接。"""
+    out = []
+    for tag, body in WORK_LI_RE.findall(html):
+        data = WORK_DATA_RE.search(tag)
+        if not data:
+            continue
+        task_url = unescape(data.group(1))
+        wid = re.search(r"[?&]workId=(\d+)", task_url)
+        title = re.search(r'<p class="overHidden2[^"]*"[^>]*>(.*?)</p>', body, re.S)
+        status = re.search(r'<p class="status[^"]*"[^>]*>(.*?)</p>', body, re.S)
+        remain = re.search(r'<div class="time[^"]*"[^>]*>(.*?)</div>', body, re.S)
+        status_raw = _text(status.group(1)) if status else ""
+        remaining = _text(remain.group(1)) if remain else ""
+        # 平台对已截止的作业不再渲染倒计时（.time 节点直接没有）：
+        # 「未交」+ 无倒计时 ⇒ 已过截止时间；另外兼容页面直接写「已过期」的情况
+        expired = (status_raw == "未交" and not remaining) or ("过期" in remaining)
+        status = STATUS_MAP.get(status_raw, "unknown")
+        if expired:
+            status = "expired"          # 逾期单独成一个状态，不再算作 todo
+        out.append({
+            "workId": wid.group(1) if wid else "",
+            "title": _text(title.group(1)) if title else "",
+            "statusRaw": status_raw,
+            "status": status,
+            "remaining": remaining,
+            "deadlineEstimate": remaining_to_deadline(remaining) if remaining else "",
+            "expired": expired,
+            "url": task_url,
+        })
+    return out
+
+
+def fetch_course_works(s: requests.Session, course: dict) -> dict:
+    """课程页取 workEnc，再请求作业列表页，返回该课程的结构化结果。"""
+    ctx = parse_course_context(fetch_course_page(s, course))
+    out = {
+        "course": course["name"] or ctx["name"],
+        "courseId": course["courseId"],
+        "clazzId": course["clazzId"],
+        "works": [],
+    }
+    if not ctx["workEnc"]:
+        out["error"] = "课程页未找到 workEnc（可能没有作业 tab，或页面结构变了）"
+        return out
+    url = (f"{ctx['domain']}/mooc2/work/list?courseId={ctx['courseId']}"
+           f"&classId={ctx['clazzId']}&cpi={ctx['cpi']}&ut=s&t={ctx['t']}"
+           f"&stuenc={ctx['stuEnc']}&enc={ctx['workEnc']}")
+    r = s.get(url, timeout=30)
+    r.raise_for_status()
+    out["works"] = parse_work_list(r.text)
+    return out
+
+
 def main():
-    ap = argparse.ArgumentParser(description="学习通收件箱作业抓取 → JSON")
+    ap = argparse.ArgumentParser(description="学习通作业抓取（课程列表页版）→ JSON")
     ap.add_argument("-u", "--user", help="手机号/超星号（不填则交互输入）")
     ap.add_argument("-p", "--passwd", help="密码（不填则交互输入）")
     ap.add_argument("-f", "--fid", default="200", help="学校 fid，默认 200（南信大）")
     ap.add_argument("--qr", action="store_true", help="扫码登录：弹二维码，用学习通 App 扫码确认（不需要密码）")
     ap.add_argument("--qr-timeout", type=int, default=180, help="扫码等待秒数，默认 180")
     ap.add_argument("--qr-dir", default=QR_DIR_DEFAULT, help="二维码存放目录（每次运行只保留最新一张），默认 output/qr")
+    ap.add_argument("--courses", default="",
+                    help="逗号分隔的课程名（精确优先，找不到再按包含匹配）；不填=内置默认 6 门，all=全部课程")
     ap.add_argument("-o", "--out", default="output/assignments.json", help="输出 JSON 路径（默认 output/assignments.json）")
-    ap.add_argument("--with-status", dest="status", action="store_true", default=True,
-                    help="请求每条作业页标注 todo/done/pending（默认开启）")
+    # 兼容旧参数：本路径的状态直接来自作业列表页，--no-status 已无意义
+    ap.add_argument("--with-status", dest="status", action="store_true", default=True, help=argparse.SUPPRESS)
     ap.add_argument("--no-status", dest="status", action="store_false",
-                    help="只列作业，不判定提交状态（不发额外请求）")
-    ap.add_argument("--keep-notices", action="store_true", help="在 JSON 里保留原始通知条数统计")
+                    help="兼容旧参数：本路径状态直接来自列表页，开关无效")
     args = ap.parse_args()
 
-    print("[1/3] 登录中 …")
+    print("[1/4] 登录中 …")
     if args.qr:
         s = login_qr(args.fid, qr_dir=args.qr_dir, timeout_s=args.qr_timeout)
         user = "扫码登录"
@@ -381,24 +579,50 @@ def main():
         sys.exit("登录态校验失败（账号或密码错误 / 二维码未确认）")
     print("      登录成功")
 
-    print("[2/3] 拉取收件箱通知 …")
-    notices, nstats = fetch_notices(s)
-    items = parse_assignments(notices)
-    print(f"      通知 {len(notices)} 条（翻了 {nstats['pages']} 页）→ 作业 {len(items)} 个")
-    if nstats["capped"]:
-        print("      ! 收件箱接口不返回更早的通知：只拿到最近一页，"
-              "更早发布的作业不会出现在结果里（课程侧作业列表可补，见 README「已知限制」）")
+    print("[2/4] 获取课程列表 …")
+    courses = fetch_courses(s, args.fid)
+    print(f"      共 {len(courses)} 门课程：")
+    for idx, c in enumerate(courses, 1):
+        print(f"        {idx:2d}. {c['name']}  ({c['courseId']}/{c['clazzId']})")
 
-    if args.status:
-        print("[3/3] 判定提交状态 …")
-        for it in items:
-            it.update(resolve_status(s, it["url"]))
-            time.sleep(0.6)
+    raw = args.courses.strip()
+    if raw.lower() == "all":
+        wanted = []
     else:
-        print("[3/3] 跳过状态判定（默认会判定，--no-status 可关闭）")
-        for it in items:
-            it.update({"status": "unknown", "score": "", "viewUrl": ""})
+        wanted = [x.strip() for x in raw.split(",") if x.strip()] or DEFAULT_COURSES
+    picked, missing = match_courses(courses, wanted)
+    if wanted:
+        print(f"      按名字匹配到 {len(picked)} 门")
+        for w in missing:
+            print(f"      ! 没找到课程：{w}")
+    else:
+        print("      抓取全部课程")
+    if not picked:
+        sys.exit("没有匹配到任何课程，已退出")
 
+    print("[3/4] 抓取课程作业列表 …")
+    results = []
+    for c in picked:
+        try:
+            res = fetch_course_works(s, c)
+        except Exception as e:                     # 单门课失败不影响整体
+            res = {"course": c["name"], "courseId": c["courseId"],
+                   "clazzId": c["clazzId"], "works": [], "error": str(e)[:150]}
+        results.append(res)
+        note = f"  ! {res['error']}" if res.get("error") else ""
+        print(f"        {c['name']}: {len(res['works'])} 条{note}")
+        time.sleep(0.5)
+
+    items = []
+    for res in results:
+        for w in res["works"]:
+            item = dict(w)
+            item["course"] = res["course"]
+            item["courseId"] = res["courseId"]
+            item["clazzId"] = res["clazzId"]
+            items.append(item)
+
+    print("[4/4] 落盘 …")
     payload = {
         "meta": {
             "fetchedAt": datetime.now().isoformat(timespec="seconds"),
@@ -406,12 +630,16 @@ def main():
                         else (user[:3] + "****" + user[-2:] if len(user) > 5 else "****")),
             "loginMethod": "qr" if args.qr else "password",
             "fid": args.fid,
-            "noticeCount": len(notices),
-            "noticePages": nstats["pages"],
-            "noticeCapped": nstats["capped"],
-            "assignmentCount": len(items),
-            "withStatus": bool(args.status),
+            "courseCount": len(courses),
+            "scannedCourses": [
+                dict({"name": r["course"], "workCount": len(r["works"])},
+                     **({"error": r["error"]} if r.get("error") else {}))
+                for r in results
+            ],
+            "workCount": len(items),
+            "expiredCount": sum(1 for it in items if it["status"] == "expired"),
         },
+        "courses": results,
         "assignments": items,
     }
     out_dir = os.path.dirname(os.path.abspath(args.out))
@@ -420,38 +648,39 @@ def main():
         json.dump(payload, f, ensure_ascii=False, indent=2)
     print(f"      写入 {args.out}")
 
-    def line(i):
-        flag = "已逾期" if (i["status"] == "todo" and i["expired"]) else i["status"]
-        sc = f"  {i['score']}分" if i["score"] else ""
-        return f"  - [{i['course']}] {i['title']}  ddl={i['deadline'] or '-'}  <{flag}>{sc}"
+    def line(it):
+        remain = f"  [{it['remaining']}]" if it["remaining"] else ""
+        ddl = f"  ddl≈{it['deadlineEstimate']}" if it["deadlineEstimate"] else ""
+        flag = "  ❗已逾期" if it.get("expired") else ""
+        return f"  - [{it['course']}] {it['title']}{remain}{ddl}{flag}"
 
-    if not args.status:
-        print("\n全部作业（未判定状态）：")
-        for i in items:
+    todo = [i for i in items if i["status"] == "todo"]
+    over = [i for i in items if i["status"] == "expired"]
+    pend = [i for i in items if i["status"] == "pending"]
+    done = [i for i in items if i["status"] == "done"]
+    other = [i for i in items if i["status"] not in ("todo", "expired", "pending", "done")]
+    print(f"\n未交 {len(todo)} | 已逾期 {len(over)} | 待批阅 {len(pend)} | 已完成 {len(done)}" +
+          (f" | 其他 {len(other)}" if other else ""))
+    if todo:
+        print("\n未交：")
+        for i in todo:
             print(line(i))
-    else:
-        todo = [i for i in items if i["status"] == "todo"]
-        pend = [i for i in items if i["status"] == "pending"]
-        done = [i for i in items if i["status"] == "done"]
-        other = [i for i in items if i["status"] not in ("todo", "pending", "done")]
-        print(f"\n未完成 {len(todo)} | 待批阅 {len(pend)} | 已完成 {len(done)}" +
-              (f" | 其他 {len(other)}" if other else ""))
-        if todo:
-            print("\n未完成：")
-            for i in todo:
-                print(line(i))
-        if pend:
-            print("\n已交待批阅：")
-            for i in pend:
-                print(line(i))
-        if done:
-            print("\n已完成：")
-            for i in done:
-                print(line(i))
-        if other:
-            print("\n状态未知：")
-            for i in other:
-                print(line(i))
+    if over:
+        print("\n已逾期：")
+        for i in over:
+            print(line(i))
+    if pend:
+        print("\n已交待批阅：")
+        for i in pend:
+            print(line(i))
+    if done:
+        print("\n已完成：")
+        for i in done:
+            print(line(i))
+    if other:
+        print("\n状态未知：")
+        for i in other:
+            print(line(i))
 
 
 if __name__ == "__main__":
