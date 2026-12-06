@@ -148,17 +148,8 @@ python3 fetch_assignments.py --qr
 
 > 验证记录：浏览器里扫码后页面自动跳 `i.chaoxing.com/base`，cookie 从 109 字符涨到 749 字符，`i.chaoxing.com/base/getNoticeCount` 返回 `{"status":true}`。
 
-## 已知限制：收件箱只给最近 20 条
+## 已知限制
 
-`getNoticeList` 的 `lastGetId` 翻页**不生效**（2026-12 实测）：带上一页返回的 `lastGetId` 再请求，
-拿到的还是同一页 20 条，`lastPage` 恒为 0。脚本现在的处理是「uuid 去重 + 无新条目即停」，
-并在输出里打一行警告，同时把 `meta.noticeCapped` 写成 `true`。
-
-后果：**更早发布、但没出现在最近 20 条里的作业通知抓不到**。例如：
-
-- 自己的账号：20 条通知 → 9 个作业，`人工智能通识I 实验1-3 Raptor`（ddl 2026-12-11）不在里面；
-- 同学账号（只有 11 条通知，未满一页）：同一条却能抓到。
-
-也就是说，本工具抓的是「老师发过的作业通知」，不是「课程里全部作业」。要覆盖没发通知的作业，
-得走课程侧（`cards` 页里 `api/work` 的 iframe，或课程页作业 tab），目前未实现。
-
+- 收件箱分页参数是 `lastValue`（值是上一页的 `lastGetId`），用错参数会永远停在第一页 20 条。
+  详见 [NOTES.md](NOTES.md) 第 2 节。
+- 只覆盖「老师发过作业通知」的作业；没发通知的课程级作业，课程侧也补不到（见 NOTES.md 第 6 节）。

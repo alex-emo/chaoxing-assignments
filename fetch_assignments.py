@@ -232,18 +232,18 @@ def check_login(s: requests.Session) -> bool:
 
 
 # ─────────────────────────── 抓取 ───────────────────────────
-def fetch_notices(s: requests.Session, max_pages: int = 20) -> tuple[list, dict]:
+def fetch_notices(s: requests.Session, max_pages: int = 50) -> tuple[list, dict]:
     """拉收件箱通知，返回 (notices, stats)。
 
-    实测坑（2026-12）：服务端虽然返回 lastGetId，但**换页不生效**——再请求一次
-    仍然是同一页 20 条，lastPage 恒为 0。所以这里用「uuid 去重 + 无新条目即停」，
-    并把 capped 标记带出去：capped=True 表示只拿到了最近一页，更早的通知取不到。
+    分页参数是 **lastValue**（服务端在 lastGetId 字段里返回的游标），不是 lastGetId。
+    用错参数时服务端会一直返回同一页 20 条（lastPage 恒 0），这是之前"只拿到 20 条"的原因。
+    这里仍用 uuid 去重兜底：某页没有新条目就停，避免死循环。
     """
-    out, seen, last_id, page, capped = [], set(), "", 0, False
+    out, seen, cursor, page, capped = [], set(), "", 0, False
     while page < max_pages:
         params = {"type": 2, "tag": ""}
-        if last_id:
-            params["lastGetId"] = last_id
+        if cursor:
+            params["lastValue"] = cursor
         r = s.get(NOTICE_BASE + NOTICE_LIST, params=params, timeout=20)
         r.raise_for_status()
         data = r.json().get("notices") or {}
@@ -257,13 +257,12 @@ def fetch_notices(s: requests.Session, max_pages: int = 20) -> tuple[list, dict]
                 seen.add(key)
             out.append(n)
             new += 1
-        last_id = data.get("lastGetId") or ""
+        nxt = data.get("lastGetId") or ""
         page += 1
-        if not lst:
+        if not lst or new == 0 or not nxt or nxt == cursor:
+            capped = bool(lst) and new == 0
             break
-        if new == 0:                      # 翻页没带来新数据 → 服务端不支持翻页
-            capped = True
-            break
+        cursor = nxt
         if data.get("lastPage"):
             break
     return out, {"pages": page, "unique": len(seen), "capped": capped}
@@ -317,31 +316,41 @@ def parse_assignments(notices: list) -> list:
     return items
 
 
-def resolve_status(s: requests.Session, work_url: str) -> dict:
+def resolve_status(s: requests.Session, work_url: str, retries: int = 3) -> dict:
     """请求作业页，按跳转路径判定：dowork=未完成，view=已提交。
 
-    分数只认页面里 `<span class="resultNum"><i>NN.N</i>分</span>` —— 这是作业总分；
-    正文里的「共52题，100分」是题型分值，不能用。没有 resultNum 说明尚未出分（待批阅）。
+    分数只认 `<span class="resultNum"><i>NN.N</i>分</span>`；正文「共52题，100分」是题型分值，不能用。
+    注意：连续请求太快会被导到 `/antispiderShowVerify.ac`（滑块验证），所以这里带退避重试。
     """
-    try:
-        r = s.get(work_url, allow_redirects=True, timeout=30)
-    except Exception as e:
-        return {"status": "unknown", "score": None, "viewUrl": None, "error": str(e)[:120]}
+    last_err = ""
+    for attempt in range(retries):
+        try:
+            r = s.get(work_url, allow_redirects=True, timeout=30)
+        except Exception as e:
+            last_err = str(e)[:120]
+            time.sleep(1.5)
+            continue
 
-    path = urlparse(r.url).path
-    text = r.text
-    score_m = SCORE_RE.search(text)
-    score = score_m.group(1) if score_m else None
+        hit_antispider = "antispider" in r.url.lower()
+        path = urlparse(r.url).path
+        text = r.text
+        score_m = SCORE_RE.search(text)
+        score = score_m.group(1) if score_m else None
 
-    if "/work/dowork" in path:
-        return {"status": "todo", "score": None, "viewUrl": r.url}
-    if "/work/view" in path:
-        if score is not None:
-            return {"status": "done", "score": score, "viewUrl": r.url}
-        if "待批阅" in text:
-            return {"status": "pending", "score": None, "viewUrl": r.url}
-        return {"status": "done", "score": None, "viewUrl": r.url}
-    return {"status": "unknown", "score": score, "viewUrl": r.url, "path": path}
+        if hit_antispider:
+            last_err = "antispider"
+            time.sleep(3 + attempt * 3)
+            continue
+        if "/work/dowork" in path:
+            return {"status": "todo", "score": None, "viewUrl": r.url}
+        if "/work/view" in path:
+            if score is not None:
+                return {"status": "done", "score": score, "viewUrl": r.url}
+            if "待批阅" in text:
+                return {"status": "pending", "score": None, "viewUrl": r.url}
+            return {"status": "done", "score": None, "viewUrl": r.url}
+        return {"status": "unknown", "score": score, "viewUrl": r.url, "path": path}
+    return {"status": "unknown", "score": None, "viewUrl": None, "error": last_err or "unknown"}
 
 
 def main():
@@ -384,6 +393,7 @@ def main():
         print("[3/3] 判定提交状态 …")
         for it in items:
             it.update(resolve_status(s, it["url"]))
+            time.sleep(0.6)
     else:
         print("[3/3] 跳过状态判定（默认会判定，--no-status 可关闭）")
         for it in items:
