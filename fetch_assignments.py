@@ -9,14 +9,14 @@ fetch_assignments.py —— 学习通作业抓取器（单文件 / 纯接口 / �
     B. 扫码     ──/refreshQRCode → /createqr → 轮询 /getauthstatus/v2
   拿到 cookie ──>
   i.chaoxing.com/base → 课程列表接口（/mooc2-ans/visit/courselistdata）取全部课程名 ──>
-  按 --courses 给的名字匹配课程（不硬编码课程 id）──>
+  按 .config / --courses 给的名字匹配课程（不硬编码课程 id）──>
   逐课程：stucoursemiddle?...&pageHeader=8（作业 tab）拿到 workEnc ──>
   mooc2/work/list 解析作业行（标题 / 状态 / 剩余时间）──> 落盘 JSON
 
 用法：
   python3 fetch_assignments.py -u 手机号 -p 密码 --courses "人工智能通识I,线性代数,程序设计基础"
   python3 fetch_assignments.py --qr --courses "高等数学Ⅰ（1）,思想道德与法治,形势与政策（1）"
-  python3 fetch_assignments.py --qr                 # 不传 --courses = 内置默认 6 门；--courses all = 全部课程
+  python3 fetch_assignments.py --qr                 # 不传 --courses = 按 .config；--courses all = 全部课程
 
 依赖：requests、cryptography
   pip install requests cryptography
@@ -370,15 +370,13 @@ STATUS_MAP = {
     "已结束": "expired",
 }
 
-# 默认要抓的课程名（不写死课程 id；--courses 覆盖，传 all 表示全部课程）
-DEFAULT_COURSES = [
-    "人工智能通识I",
-    "线性代数",
-    "程序设计基础",
-    "高等数学Ⅰ（1）",
-    "思想道德与法治",
-    "形势与政策（1）",
-]
+# 课程配置文件：每行一门要抓的课程名，行首加 # = 不需要；空行忽略。
+# 文件不存在时会自动创建，并填入账号下的全部课程（默认全部启用）。
+CONFIG_HEADER = """# 学习通课程清单：需要抓取的课程保留一行，不需要的在行首加 #。
+# 首次运行自动创建，已填入账号下的全部课程（默认全部启用）。
+# 按行精确匹配课程名；空行忽略。
+"""
+CONFIG_DEFAULT = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".config")
 
 # 作业行：<li onclick="goTask(this);" data="...任务页..."> ... </li>
 WORK_LI_RE = re.compile(r'(<li\b[^>]*\bonclick="goTask\(this\);"[^>]*>)(.*?)</li>', re.S)
@@ -456,6 +454,46 @@ def match_courses(courses: list, wanted: list):
                 seen.add(key)
                 picked.append(c)
     return picked, missing
+
+
+def load_config(path: str):
+    """读 .config 里启用的课程名；文件不存在返回 None。"""
+    if not os.path.exists(path):
+        return None
+    names = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#"):
+                names.append(line)
+    return names
+
+
+def write_config(path: str, courses: list) -> None:
+    """自动创建 .config：写入账号下的全部课程（默认全部启用）。"""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(CONFIG_HEADER)
+        for c in courses:
+            f.write(c["name"] + "\n")
+
+
+def resolve_wanted(args, courses: list):
+    """决定抓哪些课程：--courses 优先；否则读 .config；没有 .config 就创建并全选。
+
+    返回 (wanted, source)：wanted 为空 = 全部课程；
+    source ∈ {"all", "cli", "config", "created"}。
+    """
+    raw = args.courses.strip()
+    if raw.lower() == "all":
+        return [], "all"
+    if raw:
+        return [x.strip() for x in raw.split(",") if x.strip()], "cli"
+    names = load_config(args.config)
+    if names is None:
+        write_config(args.config, courses)
+        return [c["name"] for c in courses], "created"
+    return names, "config"
 
 
 def fetch_course_page(s: requests.Session, course: dict) -> str:
@@ -559,7 +597,9 @@ def main():
     ap.add_argument("--qr-timeout", type=int, default=180, help="扫码等待秒数，默认 180")
     ap.add_argument("--qr-dir", default=QR_DIR_DEFAULT, help="二维码存放目录（每次运行只保留最新一张），默认 output/qr")
     ap.add_argument("--courses", default="",
-                    help="逗号分隔的课程名（精确优先，找不到再按包含匹配）；不填=内置默认 6 门，all=全部课程")
+                    help="逗号分隔的课程名（精确优先，找不到再按包含匹配）；不填=读 .config，all=全部课程")
+    ap.add_argument("--config", default=CONFIG_DEFAULT,
+                    help="课程配置文件（默认脚本目录下 .config；不存在会自动创建并填入全部课程）")
     ap.add_argument("-o", "--out", default="output/assignments.json", help="输出 JSON 路径（默认 output/assignments.json）")
     # 兼容旧参数：本路径的状态直接来自作业列表页，--no-status 已无意义
     ap.add_argument("--with-status", dest="status", action="store_true", default=True, help=argparse.SUPPRESS)
@@ -585,18 +625,21 @@ def main():
     for idx, c in enumerate(courses, 1):
         print(f"        {idx:2d}. {c['name']}  ({c['courseId']}/{c['clazzId']})")
 
-    raw = args.courses.strip()
-    if raw.lower() == "all":
-        wanted = []
+    wanted, source = resolve_wanted(args, courses)
+    if source == "all":
+        print("      抓取全部课程")
+    elif source == "created":
+        print(f"      已创建配置 {args.config}"
+              f"（{len(wanted)} 门课程，默认全部启用；不需要的课程在行首加 #）")
     else:
-        wanted = [x.strip() for x in raw.split(",") if x.strip()] or DEFAULT_COURSES
+        print(f"      课程来自 {args.config}：启用 {len(wanted)} 门")
+    if source == "config" and not wanted:
+        sys.exit(f"{args.config} 里没有启用的课程（行首 # 表示不需要）")
     picked, missing = match_courses(courses, wanted)
     if wanted:
         print(f"      按名字匹配到 {len(picked)} 门")
         for w in missing:
             print(f"      ! 没找到课程：{w}")
-    else:
-        print("      抓取全部课程")
     if not picked:
         sys.exit("没有匹配到任何课程，已退出")
 

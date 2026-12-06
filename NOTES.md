@@ -128,11 +128,16 @@
 ## 8. 用法
 
 ```bash
-python3 fetch_assignments.py --qr                              # 内置默认 6 门（专业课 + 数学 + 思政）
+python3 fetch_assignments.py --qr                              # 按 .config（首次运行自动生成，填入全部课程）
 python3 fetch_assignments.py --qr --courses "人工智能通识I,线性代数"
-python3 fetch_assignments.py --qr --courses all                # 全部课程
+python3 fetch_assignments.py --qr --courses all                # 本次抓全部课程（忽略 .config）
 python3 fetch_assignments.py -u 手机号 -p 密码 --courses "高等数学Ⅰ（1）,思想道德与法治,形势与政策（1）"
 python3 scan_course.py --course <cid> --clazz <clid>           # 旧原型（仅对"作业挂知识点"的课程有效）
 ```
 
 输出：`output/assignments.json`（按 `未交 / 待批阅 / 已完成 / 未知` 分组打印；JSON 里含每门课的作业、状态、倒计时、入口链接）。
+
+`.config`（默认在脚本目录）：每行一门课程名，行首 `#` = 不需要；空行忽略。
+文件不存在时，脚本获取完课程列表后自动创建，并写入账号下全部课程名（全部启用），随后按它匹配抓取。
+`--courses` 传了值则本次忽略 `.config`；`--courses all` 抓全部课程。
+

@@ -12,6 +12,7 @@ chaoxing-assignments/
 ├── requirements.txt
 ├── README.md
 ├── NOTES.md                 # 接口 / 踩坑笔记
+├── .config                  # 课程清单（首次运行自动生成；# 注释掉不需要的）
 └── output/                  # 默认输出目录
     └── assignments.json     # 最近一次抓取结果（git 忽略即可，含作业链接）
 ```
@@ -28,7 +29,7 @@ pip install requests cryptography
 ### 运行
 
 ```bash
-# 扫码登录（推荐）：不传 --courses 时用脚本内置的 6 门课程名
+# 扫码登录（推荐）：不传 --courses 时按 .config 选课程（首次运行自动生成，填入全部课程）
 python3 fetch_assignments.py --qr
 
 # 只抓指定的几门（逗号分隔课程名，按名字匹配，不写死 id）
@@ -41,8 +42,19 @@ python3 fetch_assignments.py --qr --courses all
 python3 fetch_assignments.py -u 你的手机号 -p '你的密码'
 ```
 
-`--courses` 用逗号分隔课程名：**精确匹配优先，找不到再按包含匹配**；不填 = 内置默认 6 门（专业课 + 数学 + 思政），`--courses all` = 全部课程。
-脚本会先把所有课程名打印出来，再按名字过滤。
+课程选择优先级：`--courses`（本次临时指定）> `.config`（平时用这个）> `--courses all`（全部课程）。
+
+```text
+# 学习通课程清单：需要抓取的课程保留一行，不需要的在行首加 #
+# 首次运行自动创建，已填入账号下的全部课程（默认全部启用）
+人工智能通识I
+线性代数
+# 军事理论（同济大学版）        ← 行首加 # 后就不再抓这门
+程序设计基础
+```
+
+`.config` 不存在时会自动创建，并填入账号下的**全部课程**（默认全部启用），之后按它筛选；
+`--courses` 的匹配规则是**精确优先，找不到再按包含匹配**。脚本会先把所有课程名打印出来，方便复制进 `.config`。
 
 参数：
 
@@ -51,7 +63,8 @@ python3 fetch_assignments.py -u 你的手机号 -p '你的密码'
 | `-u/--user` | 手机号/超星号，不填则交互输入 |
 | `-p/--passwd` | 密码，不填则 `getpass` 隐藏输入 |
 | `-f/--fid` | 学校 fid，默认 `200`（南信大）。取登录页 URL 里的 `fid=` |
-| `--courses` | 逗号分隔的课程名；不填 = 内置默认 6 门，`all` = 全部课程 |
+| `--courses` | 逗号分隔的课程名，临时覆盖 `.config`；`all` = 全部课程 |
+| `--config` | 课程配置文件路径，默认脚本目录下的 `.config`（不存在会自动创建） |
 | `-o/--out` | 输出 JSON，默认 `output/assignments.json` |
 | `--qr` | 扫码登录（不需要密码） |
 | `--qr-timeout` | 扫码等待秒数，默认 180 |
@@ -136,7 +149,7 @@ python3 fetch_assignments.py -u 你的手机号 -p '你的密码'
 | `url` | 作业入口（`mooc-ans/mooc2/work/task?…`，带 enc） |
 
 ### 已知行为
-- 课程列表接口返回**全部修读中课程**（含已结束的），脚本照单全收，`--courses` 过滤。
+- 课程列表接口返回**全部修读中课程**（含已结束的），脚本照单全收，再按 `.config` / `--courses` 过滤。
 - 作业列表页一次渲染全部作业，无分页。
 - 页面显示「暂无作业」的课程：`works` 为空数组，不报错。
 - 提交状态直接来自列表页每行的 `已完成 / 未交 / 待批阅 / 未开始`，不需要再逐条请求作业页。
