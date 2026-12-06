@@ -4,14 +4,19 @@
 fetch_assignments.py —— 学习通作业抓取器（单文件 / 纯接口 / 无浏览器）
 
 流程：
-  账号密码 ──AES──> passport2.chaoxing.com/fanyalogin ──cookie──>
+  登录（二选一）：
+    A. 账号密码 ──AES──> passport2.chaoxing.com/fanyalogin
+    B. 扫码     ──/refreshQRCode → /createqr → 轮询 /getauthstatus/v2
+  拿到 cookie ──>
   notice.chaoxing.com/mobile/notice/getNoticeList（分页）──>
   过滤 attachmentType=25 且含「作业名称：」──> 去重合并 ──> 落盘 JSON
 
 用法：
   python3 fetch_assignments.py                      # 交互式输入账号密码
   python3 fetch_assignments.py -u 手机号 -p 密码 -f 200 -o assignments.json
-  python3 fetch_assignments.py --with-status        # 额外标注 未完成/已完成/待审核（会多发 N 个请求）
+  python3 fetch_assignments.py --qr                 # 扫码登录（不需要密码，学习通 App 扫二维码）
+  python3 fetch_assignments.py --qr --qr-timeout 300
+  python3 fetch_assignments.py --no-status          # 只列作业，不判定提交状态
 
 依赖：requests、cryptography
   pip install requests cryptography
@@ -23,8 +28,11 @@ import getpass
 import json
 import os
 import re
+import shutil
 import sys
+import time
 from datetime import datetime
+from pathlib import Path
 
 import requests
 from urllib.parse import urlparse
@@ -37,6 +45,9 @@ UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
 LOGIN_PAGE = "https://passport2.chaoxing.com/login"
 LOGIN_API = "https://passport2.chaoxing.com/fanyalogin"
 AES_KEY = b"u2oh6Vu^HWe4_AES"          # login.js 里的 transferKey（t=true 时启用）
+QR_REFRESH = "https://passport2.chaoxing.com/refreshQRCode"
+QR_IMAGE = "https://passport2.chaoxing.com/createqr"
+QR_STATUS = "https://passport2.chaoxing.com/getauthstatus/v2"
 NOTICE_BASE = "https://notice.chaoxing.com"
 NOTICE_LIST = "/mobile/notice/getNoticeList"
 CHECK_LOGIN = "/mobile/notice/checkLogin"
@@ -53,6 +64,123 @@ def aes_encrypt(msg: str) -> str:
     data = padder.update(msg.encode()) + padder.finalize()
     enc = Cipher(algorithms.AES(AES_KEY), modes.CBC(AES_KEY)).encryptor()
     return base64.b64encode(enc.update(data) + enc.finalize()).decode()
+
+
+# ───────────────────── 二维码显示 / 轮换 ─────────────────────
+QR_DIR_DEFAULT = "output/qr"
+
+
+def _kitty_escape(png: Path) -> None:
+    """用 kitty graphics protocol 直接把 PNG 贴进终端（a=T：传输并显示）。"""
+    data = base64.standard_b64encode(png.read_bytes()).decode()
+    chunk = 4096
+    parts = [data[i:i + chunk] for i in range(0, len(data), chunk)] or [""]
+    out = []
+    for idx, part in enumerate(parts):
+        more = 1 if idx < len(parts) - 1 else 0
+        head = "\033_Ga=T,f=100," + (f"m={more};" if idx < len(parts) - 1 else "m=0;")
+        out.append(head + part + "\033\\")
+    sys.stdout.write("".join(out))
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+
+
+def show_qr(png: Path) -> None:
+    """尽量把二维码画在终端里：kitty → kitten icat → xdg-open → 只给路径。"""
+    try:
+        if os.environ.get("KITTY_WINDOW_ID"):
+            _kitty_escape(png)
+            return
+    except Exception:
+        pass
+    try:
+        import subprocess
+        if shutil.which("kitten"):
+            subprocess.run(["kitten", "icat", "--clear", str(png)], check=False,
+                           stdout=sys.stdout, stderr=subprocess.DEVNULL)
+            return
+        if os.name == "nt":
+            os.startfile(str(png))  # type: ignore[attr-defined]
+            return
+        if shutil.which("xdg-open"):
+            subprocess.Popen(["xdg-open", str(png)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+    print(f"[扫码登录] 终端不支持贴图，请手动打开: {png}")
+
+
+def qr_path_for(qr_dir: str | Path = QR_DIR_DEFAULT) -> Path:
+    """生成带时间戳的二维码路径，并清掉目录里此前的二维码（只留最新一张）。"""
+    d = Path(qr_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    for old in d.glob("qr_*.png"):
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    return d / f"qr_{datetime.now():%Y%m%d-%H%M%S}.png"
+
+
+def login_qr(fid: str = "200", refer: str = "https://i.chaoxing.com/base",
+             qr_dir: str | Path = QR_DIR_DEFAULT, timeout_s: int = 180,
+             poll_s: float = 3.0) -> requests.Session:
+    """扫码登录：把二维码存成图片并自动弹出，用学习通 App 扫码确认。
+
+    与网页 JS 完全同源的 4 步：
+      1. GET  /login               建立会话 cookie（同时页面里有 uuid/enc，但这里直接换新码）
+      2. POST /refreshQRCode       -> {uuid, enc}
+      3. GET  /createqr?uuid=&fid= 二维码图片（约 270x270 JPEG）
+      4. POST /getauthstatus/v2    轮询：未扫 type=3 / 失效 type=2 / 成功 status=true
+
+    成功后 cookie 落在同一个 Session 上，后续请求直接复用，不需要任何密码。
+    """
+    s = requests.Session()
+    s.headers.update({"User-Agent": UA})
+    s.get(LOGIN_PAGE, params={"fid": fid, "refer": refer}, timeout=30)
+
+    def new_qr():
+        d = s.post(QR_REFRESH, timeout=30).json()
+        return d.get("uuid"), d.get("enc")
+
+    uuid, enc = new_qr()
+    if not uuid:
+        raise SystemExit("二维码创建失败：/refreshQRCode 未返回 uuid")
+
+    qp = qr_path_for(qr_dir)
+    qp.write_bytes(s.get(QR_IMAGE, params={"uuid": uuid, "fid": fid}, timeout=30).content)
+    print(f"[扫码登录] 二维码: {qp}（{timeout_s}s 内有效，失效会自动换码）")
+    show_qr(qp)
+    print("[扫码登录] 用学习通 App 扫一扫，并在手机上确认")
+
+    deadline = time.time() + timeout_s
+    refreshes = 0
+    while time.time() < deadline:
+        time.sleep(poll_s)
+        try:
+            d = s.post(QR_STATUS, data={"enc": enc, "uuid": uuid,
+                                        "doubleFactorLogin": 0,
+                                        "forbidotherlogin": "false"}, timeout=15).json()
+        except Exception as exc:
+            print(f"[扫码登录] 轮询异常，忽略: {exc}")
+            continue
+        if d.get("status"):
+            if d.get("containTwoFactorLogin"):
+                raise SystemExit("[扫码登录] 该账号需要双因子验证，请先在浏览器手动登录，再用 --cookie 方式")
+            print("[扫码登录] 登录成功")
+            return s
+        if str(d.get("type")) == "2":  # 二维码失效
+            if refreshes >= 3:
+                raise SystemExit("[扫码登录] 二维码多次失效，放弃")
+            refreshes += 1
+            uuid, enc = new_qr()
+            qp = qr_path_for(qr_dir)          # 换码同时清掉旧图
+            qp.write_bytes(s.get(QR_IMAGE, params={"uuid": uuid, "fid": fid}, timeout=30).content)
+            print(f"[扫码登录] 二维码已刷新（第 {refreshes} 次）: {qp}")
+            show_qr(qp)
+        else:
+            print(f"[扫码登录] 等待扫码… ({d.get('mes', '')})", end="\r", flush=True)
+    raise SystemExit("[扫码登录] 等待超时，请重试")
 
 
 def login(uname: str, pwd: str, fid: str = "200", refer: str = "https://i.chaoxing.com/base") -> requests.Session:
@@ -104,9 +232,14 @@ def check_login(s: requests.Session) -> bool:
 
 
 # ─────────────────────────── 抓取 ───────────────────────────
-def fetch_notices(s: requests.Session, max_pages: int = 100) -> list:
-    """收件箱全量分页（每页 20 条）"""
-    out, last_id, page = [], "", 0
+def fetch_notices(s: requests.Session, max_pages: int = 20) -> tuple[list, dict]:
+    """拉收件箱通知，返回 (notices, stats)。
+
+    实测坑（2026-12）：服务端虽然返回 lastGetId，但**换页不生效**——再请求一次
+    仍然是同一页 20 条，lastPage 恒为 0。所以这里用「uuid 去重 + 无新条目即停」，
+    并把 capped 标记带出去：capped=True 表示只拿到了最近一页，更早的通知取不到。
+    """
+    out, seen, last_id, page, capped = [], set(), "", 0, False
     while page < max_pages:
         params = {"type": 2, "tag": ""}
         if last_id:
@@ -114,12 +247,26 @@ def fetch_notices(s: requests.Session, max_pages: int = 100) -> list:
         r = s.get(NOTICE_BASE + NOTICE_LIST, params=params, timeout=20)
         r.raise_for_status()
         data = r.json().get("notices") or {}
-        out.extend(data.get("list") or [])
+        lst = data.get("list") or []
+        new = 0
+        for n in lst:
+            key = n.get("uuid") or n.get("idCode")
+            if key and key in seen:
+                continue
+            if key:
+                seen.add(key)
+            out.append(n)
+            new += 1
         last_id = data.get("lastGetId") or ""
-        if not data.get("lastPage") or not last_id:
-            break
         page += 1
-    return out
+        if not lst:
+            break
+        if new == 0:                      # 翻页没带来新数据 → 服务端不支持翻页
+            capped = True
+            break
+        if data.get("lastPage"):
+            break
+    return out, {"pages": page, "unique": len(seen), "capped": capped}
 
 
 def parse_assignments(notices: list) -> list:
@@ -202,6 +349,9 @@ def main():
     ap.add_argument("-u", "--user", help="手机号/超星号（不填则交互输入）")
     ap.add_argument("-p", "--passwd", help="密码（不填则交互输入）")
     ap.add_argument("-f", "--fid", default="200", help="学校 fid，默认 200（南信大）")
+    ap.add_argument("--qr", action="store_true", help="扫码登录：弹二维码，用学习通 App 扫码确认（不需要密码）")
+    ap.add_argument("--qr-timeout", type=int, default=180, help="扫码等待秒数，默认 180")
+    ap.add_argument("--qr-dir", default=QR_DIR_DEFAULT, help="二维码存放目录（每次运行只保留最新一张），默认 output/qr")
     ap.add_argument("-o", "--out", default="output/assignments.json", help="输出 JSON 路径（默认 output/assignments.json）")
     ap.add_argument("--with-status", dest="status", action="store_true", default=True,
                     help="请求每条作业页标注 todo/done/pending（默认开启）")
@@ -210,19 +360,25 @@ def main():
     ap.add_argument("--keep-notices", action="store_true", help="在 JSON 里保留原始通知条数统计")
     args = ap.parse_args()
 
-    user = args.user or input("学习通手机号/超星号: ").strip()
-    pwd = args.passwd or getpass.getpass("学习通密码: ")
-
     print("[1/3] 登录中 …")
-    s = login(user, pwd, args.fid)
+    if args.qr:
+        s = login_qr(args.fid, qr_dir=args.qr_dir, timeout_s=args.qr_timeout)
+        user = "扫码登录"
+    else:
+        user = args.user or input("学习通手机号/超星号: ").strip()
+        pwd = args.passwd or getpass.getpass("学习通密码: ")
+        s = login(user, pwd, args.fid)
     if not check_login(s):
-        sys.exit("登录态校验失败（账号或密码错误）")
+        sys.exit("登录态校验失败（账号或密码错误 / 二维码未确认）")
     print("      登录成功")
 
     print("[2/3] 拉取收件箱通知 …")
-    notices = fetch_notices(s)
+    notices, nstats = fetch_notices(s)
     items = parse_assignments(notices)
-    print(f"      通知 {len(notices)} 条 → 作业 {len(items)} 个")
+    print(f"      通知 {len(notices)} 条（翻了 {nstats['pages']} 页）→ 作业 {len(items)} 个")
+    if nstats["capped"]:
+        print("      ! 收件箱接口不返回更早的通知：只拿到最近一页，"
+              "更早发布的作业不会出现在结果里（课程侧作业列表可补，见 README「已知限制」）")
 
     if args.status:
         print("[3/3] 判定提交状态 …")
@@ -236,9 +392,13 @@ def main():
     payload = {
         "meta": {
             "fetchedAt": datetime.now().isoformat(timespec="seconds"),
-            "account": user[:3] + "****" + user[-2:] if len(user) > 5 else "****",
+            "account": ("qr" if user == "扫码登录"
+                        else (user[:3] + "****" + user[-2:] if len(user) > 5 else "****")),
+            "loginMethod": "qr" if args.qr else "password",
             "fid": args.fid,
             "noticeCount": len(notices),
+            "noticePages": nstats["pages"],
+            "noticeCapped": nstats["capped"],
             "assignmentCount": len(items),
             "withStatus": bool(args.status),
         },
