@@ -12,6 +12,7 @@ chaoxing-assignments/
 ├── requirements.txt
 ├── README.md
 ├── NOTES.md                 # 接口 / 踩坑笔记
+├── tests/                   # 纯解析函数单测（不联网）
 ├── .config                  # 课程清单（首次运行自动生成；# 注释掉不需要的）
 └── output/                  # 默认输出目录
     └── assignments.json     # 最近一次抓取结果（git 忽略即可，含作业链接）
@@ -42,7 +43,7 @@ python3 fetch_assignments.py --qr --courses all
 python3 fetch_assignments.py -u 你的手机号 -p '你的密码'
 ```
 
-课程选择优先级：`--courses`（本次临时指定）> `.config`（平时用这个）> `--courses all`（全部课程）。
+课程选择优先级：`--courses`（本次临时指定；`all` = 全部课程）> `.config`（平时用这个）。
 
 ```text
 # 学习通课程清单：需要抓取的课程保留一行，不需要的在行首加 #
@@ -55,6 +56,15 @@ python3 fetch_assignments.py -u 你的手机号 -p '你的密码'
 
 `.config` 不存在时会自动创建，并填入账号下的**全部课程**（默认全部启用），之后按它筛选；
 `--courses` 的匹配规则是**精确优先，找不到再按包含匹配**。脚本会先把所有课程名打印出来，方便复制进 `.config`。
+
+### 测试（纯解析函数，不联网）
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+覆盖：课程卡解析、课程页 hidden 字段、作业行四种状态（含逾期推断）、剩余时间换算、课程名匹配、
+`.config` 读写、登录态缓存存取（含 600 权限）、输出汇总。
 
 参数：
 

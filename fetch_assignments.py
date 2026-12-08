@@ -29,6 +29,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 from datetime import datetime, timedelta
@@ -59,6 +60,12 @@ SCORE_RE = re.compile(r'<span class="resultNum"[^>]*>\s*<i[^>]*>\s*([0-9.]+)\s*<
 
 
 # ─────────────────────────── 登录 ───────────────────────────
+def new_session() -> requests.Session:
+    s = requests.Session()
+    s.headers.update({"User-Agent": UA})
+    return s
+
+
 def aes_encrypt(msg: str) -> str:
     """AES-128-CBC, key=iv=transferKey, PKCS7, 输出 base64 —— 与 login.js 的 encryptByAES 等价"""
     padder = padding.PKCS7(128).padder()
@@ -95,7 +102,6 @@ def show_qr(png: Path) -> None:
     except Exception:
         pass
     try:
-        import subprocess
         if shutil.which("kitten"):
             subprocess.run(["kitten", "icat", "--clear", str(png)], check=False,
                            stdout=sys.stdout, stderr=subprocess.DEVNULL)
@@ -136,8 +142,7 @@ def login_qr(fid: str = "200", refer: str = "https://i.chaoxing.com/base",
 
     成功后 cookie 落在同一个 Session 上，后续请求直接复用，不需要任何密码。
     """
-    s = requests.Session()
-    s.headers.update({"User-Agent": UA})
+    s = new_session()
     s.get(LOGIN_PAGE, params={"fid": fid, "refer": refer}, timeout=30)
 
     def new_qr():
@@ -185,8 +190,7 @@ def login_qr(fid: str = "200", refer: str = "https://i.chaoxing.com/base",
 
 
 def login(uname: str, pwd: str, fid: str = "200", refer: str = "https://i.chaoxing.com/base") -> requests.Session:
-    s = requests.Session()
-    s.headers.update({"User-Agent": UA})
+    s = new_session()
     page = s.get(LOGIN_PAGE, params={"fid": fid, "refer": refer}, timeout=20)
     page.raise_for_status()
 
@@ -266,8 +270,7 @@ def load_session_cache(path: str):
         return None, {}
     if not (data.get("cookies") or []):
         return None, {}
-    s = requests.Session()
-    s.headers.update({"User-Agent": UA})
+    s = new_session()
     s.cookies = _cookies_from_list(data["cookies"])
     meta = data.get("meta") or {}
     meta.setdefault("savedAt", data.get("savedAt"))
@@ -282,9 +285,15 @@ def save_session_cache(path: str, s: requests.Session, meta: dict) -> None:
             "cookies": _cookies_to_list(s.cookies)}
     try:
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        tmp = path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)          # 原子替换，避免写一半损坏缓存
+        try:
+            os.chmod(path, 0o600)      # 已有文件的权限不会被 O_CREAT 改
+        except OSError:
+            pass
     except OSError as e:
         print(f"      ! 写缓存失败（{e}），本次不保存")
 
@@ -636,9 +645,9 @@ def parse_work_list(html: str) -> list:
         task_url = unescape(data.group(1))
         wid = re.search(r"[?&]workId=(\d+)", task_url)
         title = re.search(r'<p class="overHidden2[^"]*"[^>]*>(.*?)</p>', body, re.S)
-        status = re.search(r'<p class="status[^"]*"[^>]*>(.*?)</p>', body, re.S)
+        st = re.search(r'<p class="status[^"]*"[^>]*>(.*?)</p>', body, re.S)
         remain = re.search(r'<div class="time[^"]*"[^>]*>(.*?)</div>', body, re.S)
-        status_raw = _text(status.group(1)) if status else ""
+        status_raw = _text(st.group(1)) if st else ""
         remaining = _text(remain.group(1)) if remain else ""
         # 平台对已截止的作业不再渲染倒计时（.time 节点直接没有）：
         # 「未交」+ 无倒计时 ⇒ 已过截止时间；另外兼容页面直接写「已过期」的情况
@@ -680,7 +689,60 @@ def fetch_course_works(s: requests.Session, course: dict) -> dict:
     return out
 
 
-def main():
+def mask_account(user: str) -> str:
+    """账号脱敏：扫码 → qr；有手机号 → 前3后2。"""
+    if user == "扫码登录":
+        return "qr"
+    return user[:3] + "****" + user[-2:] if len(user) > 5 else "****"
+
+
+def collect_assignments(results: list) -> list:
+    """各课程的 works 拍平成 assignments（附课程名 / courseId / clazzId）。"""
+    items = []
+    for res in results:
+        for w in res["works"]:
+            items.append(dict(w, course=res["course"],
+                              courseId=res["courseId"], clazzId=res["clazzId"]))
+    return items
+
+
+def write_json(path: str, payload: dict) -> None:
+    """原子写 JSON：先写 .tmp 再 os.replace，避免中途失败留下半截文件。"""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def print_summary(items: list) -> None:
+    """终端汇总：按 未交 / 已逾期 / 待批阅 / 已完成 分组，其余归「状态未知」。"""
+    def line(it):
+        remain = f"  [{it['remaining']}]" if it["remaining"] else ""
+        ddl = f"  ddl≈{it['deadlineEstimate']}" if it["deadlineEstimate"] else ""
+        flag = "  ❗已逾期" if it.get("expired") else ""
+        return f"  - [{it['course']}] {it['title']}{remain}{ddl}{flag}"
+
+    groups = [("todo", "未交"), ("expired", "已逾期"),
+              ("pending", "已交待批阅"), ("done", "已完成")]
+    known = {k for k, _ in groups}
+    buckets = {k: [i for i in items if i["status"] == k] for k in known}
+    other = [i for i in items if i["status"] not in known]
+    head = (f"\n未交 {len(buckets['todo'])} | 已逾期 {len(buckets['expired'])} | "
+            f"待批阅 {len(buckets['pending'])} | 已完成 {len(buckets['done'])}")
+    print(head + (f" | 其他 {len(other)}" if other else ""))
+    for key, label in groups:
+        if buckets[key]:
+            print(f"\n{label}：")
+            for i in buckets[key]:
+                print(line(i))
+    if other:
+        print("\n状态未知：")
+        for i in other:
+            print(line(i))
+
+
+def parse_args():
     ap = argparse.ArgumentParser(description="学习通作业抓取（课程列表页版）→ JSON")
     ap.add_argument("-u", "--user", help="手机号/超星号（不填则交互输入）")
     ap.add_argument("-p", "--passwd", help="密码（不填则交互输入）")
@@ -701,14 +763,24 @@ def main():
     ap.add_argument("--with-status", dest="status", action="store_true", default=True, help=argparse.SUPPRESS)
     ap.add_argument("--no-status", dest="status", action="store_false",
                     help="兼容旧参数：本路径状态直接来自列表页，开关无效")
-    args = ap.parse_args()
+    return ap.parse_args()
+
+
+def main():
+    args = parse_args()
 
     print("[1/4] 登录中 …")
-    s, user, method = ensure_login(args)
+    try:
+        s, user, method = ensure_login(args)
+    except RuntimeError as e:                     # 登录接口的业务错误（验证码/双因子/密码错误）
+        sys.exit(f"登录失败：{e}")
     print("      登录成功")
 
     print("[2/4] 获取课程列表 …")
-    courses = fetch_courses(s, args.fid)
+    try:
+        courses = fetch_courses(s, args.fid)
+    except requests.RequestException as e:
+        sys.exit(f"获取课程列表失败：{e}")
     print(f"      共 {len(courses)} 门课程：")
     for idx, c in enumerate(courses, 1):
         print(f"        {idx:2d}. {c['name']}  ({c['courseId']}/{c['clazzId']})")
@@ -723,6 +795,7 @@ def main():
         print(f"      课程来自 {args.config}：启用 {len(wanted)} 门")
     if source == "config" and not wanted:
         sys.exit(f"{args.config} 里没有启用的课程（行首 # 表示不需要）")
+
     picked, missing = match_courses(courses, wanted)
     if wanted:
         print(f"      按名字匹配到 {len(picked)} 门")
@@ -744,21 +817,13 @@ def main():
         print(f"        {c['name']}: {len(res['works'])} 条{note}")
         time.sleep(0.5)
 
-    items = []
-    for res in results:
-        for w in res["works"]:
-            item = dict(w)
-            item["course"] = res["course"]
-            item["courseId"] = res["courseId"]
-            item["clazzId"] = res["clazzId"]
-            items.append(item)
+    items = collect_assignments(results)
 
     print("[4/4] 落盘 …")
     payload = {
         "meta": {
             "fetchedAt": datetime.now().isoformat(timespec="seconds"),
-            "account": ("qr" if user == "扫码登录"
-                        else (user[:3] + "****" + user[-2:] if len(user) > 5 else "****")),
+            "account": mask_account(user),
             "loginMethod": method,
             "fid": args.fid,
             "courseCount": len(courses),
@@ -773,45 +838,9 @@ def main():
         "courses": results,
         "assignments": items,
     }
-    out_dir = os.path.dirname(os.path.abspath(args.out))
-    os.makedirs(out_dir, exist_ok=True)
-    with open(args.out, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
+    write_json(args.out, payload)
     print(f"      写入 {args.out}")
-
-    def line(it):
-        remain = f"  [{it['remaining']}]" if it["remaining"] else ""
-        ddl = f"  ddl≈{it['deadlineEstimate']}" if it["deadlineEstimate"] else ""
-        flag = "  ❗已逾期" if it.get("expired") else ""
-        return f"  - [{it['course']}] {it['title']}{remain}{ddl}{flag}"
-
-    todo = [i for i in items if i["status"] == "todo"]
-    over = [i for i in items if i["status"] == "expired"]
-    pend = [i for i in items if i["status"] == "pending"]
-    done = [i for i in items if i["status"] == "done"]
-    other = [i for i in items if i["status"] not in ("todo", "expired", "pending", "done")]
-    print(f"\n未交 {len(todo)} | 已逾期 {len(over)} | 待批阅 {len(pend)} | 已完成 {len(done)}" +
-          (f" | 其他 {len(other)}" if other else ""))
-    if todo:
-        print("\n未交：")
-        for i in todo:
-            print(line(i))
-    if over:
-        print("\n已逾期：")
-        for i in over:
-            print(line(i))
-    if pend:
-        print("\n已交待批阅：")
-        for i in pend:
-            print(line(i))
-    if done:
-        print("\n已完成：")
-        for i in done:
-            print(line(i))
-    if other:
-        print("\n状态未知：")
-        for i in other:
-            print(line(i))
+    print_summary(items)
 
 
 if __name__ == "__main__":
