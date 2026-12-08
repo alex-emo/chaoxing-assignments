@@ -69,6 +69,8 @@ python3 fetch_assignments.py -u 你的手机号 -p '你的密码'
 | `--qr` | 扫码登录（不需要密码） |
 | `--qr-timeout` | 扫码等待秒数，默认 180 |
 | `--qr-dir` | 二维码存放目录，默认 `output/qr` |
+| `--cache` | 登录态缓存文件，默认脚本目录下 `.user_cache.json` |
+| `--no-cache` | 不使用缓存，强制重新扫码/输密码登录 |
 | `--no-status` | 兼容旧参数：本路径状态直接来自列表页，开关无效 |
 
 ### 抓取链路（纯接口）
@@ -199,9 +201,28 @@ python3 fetch_assignments.py --qr
 - `{"mes":"未登录","type":"3","status":false}` —— 未扫码
 - `type:"2"` —— 二维码失效，脚本自动换码（最多 3 次）并提示重扫
 - `status:true` —— 手机已确认；此时 cookie 已写入同一 Session，可直接复用
-- 若带 `containTwoFactorLogin` —— 账号开了双因子，脚本中止，改用浏览器登录后 `--cookie`
+- 若带 `containTwoFactorLogin` —— 账号开了双因子，脚本中止，改用扫码或账号密码登录
 
 > 验证记录：浏览器里扫码后页面自动跳 `i.chaoxing.com/base`，cookie 从 109 字符涨到 749 字符，`i.chaoxing.com/base/getNoticeCount` 返回 `{"status":true}`。
+
+## 登录缓存
+
+登录成功后会通过 `save_session_cache()` 把 cookie 写到脚本目录下的 `.user_cache.json`（权限 `600`），
+下次运行 `ensure_login()` 会先读它、调 `check_login()` 校验：
+
+- 校验通过 → 打印「复用缓存登录态」，**不再扫码/输密码**；
+- 校验失败（过期/被踢） → 打印「缓存登录态已失效，重新登录」，走正常登录流程，成功后覆盖缓存；
+- `--no-cache` → 跳过缓存，强制重新登录。
+
+```bash
+python3 fetch_assignments.py                      # 首次：扫码 → 写入缓存
+python3 fetch_assignments.py                      # 之后：直接复用，秒过登录
+python3 fetch_assignments.py --no-cache           # 强制重新登录
+python3 fetch_assignments.py --cache /tmp/xx.json # 指定缓存路径
+```
+
+注意：缓存文件里是**登录凭证**，不要提交/发给别人；脚本已把 `.user_cache.json` 加进 `.gitignore`。
+想「退出登录」直接删掉该文件即可。每次启动仍会调一次 `check_login()` 做校验（多 1 个请求），避免带着过期 cookie 白跑。
 
 ## 已知限制
 

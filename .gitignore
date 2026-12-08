@@ -1,3 +1,6 @@
 __pycache__/
 output/*.json
 .config
+
+# 登录态缓存（含登录凭证）
+.user_cache.json

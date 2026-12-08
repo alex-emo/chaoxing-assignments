@@ -135,9 +135,22 @@ python3 fetch_assignments.py -u 手机号 -p 密码 --courses "高等数学Ⅰ�
 python3 scan_course.py --course <cid> --clazz <clid>           # 旧原型（仅对"作业挂知识点"的课程有效）
 ```
 
-输出：`output/assignments.json`（按 `未交 / 待批阅 / 已完成 / 未知` 分组打印；JSON 里含每门课的作业、状态、倒计时、入口链接）。
+输出：`output/assignments.json`（按 `未交 / 已逾期 / 待批阅 / 已完成 / 未知` 分组打印；JSON 里含每门课的作业、状态、倒计时、入口链接）。
 
 `.config`（默认在脚本目录）：每行一门课程名，行首 `#` = 不需要；空行忽略。
 文件不存在时，脚本获取完课程列表后自动创建，并写入账号下全部课程名（全部启用），随后按它匹配抓取。
 `--courses` 传了值则本次忽略 `.config`；`--courses all` 抓全部课程。
 
+
+## 9. 登录缓存（2026-12-08）
+
+- 登录成功（扫码或密码）后，`save_session_cache()` 把 Session 的 cookie 连同 `{user, fid, method}` 写入
+  `.user_cache.json`（默认脚本目录；`--cache` 可指定；`os.open(..., 0o600)`，已加入 `.gitignore`）。
+- 下次运行 `ensure_login()` 先 `load_session_cache()` → `check_login()` 校验：
+  - 通过：复用，不扫码；打印「复用缓存登录态（<savedAt> 保存）」。
+  - 失败：打印「缓存登录态已失效，重新登录」，重新走登录流程，成功后覆盖缓存。
+  - `--no-cache`：跳过缓存强制重登。
+- cookie 序列化保留 `domain/path/secure/expires`（`requests.cookies.create_cookie` + `set_cookie`），
+  不能只存 `{name: value}`——同名 cookie 跨域会串。
+- 每次启动仍有 1 次 `check_login()` 请求（notice.chaoxing.com），用来判断缓存是否还有效。
+- 缓存里是登录凭证：别提交、别外传；「退出登录」= 删文件。

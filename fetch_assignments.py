@@ -4,7 +4,7 @@
 fetch_assignments.py —— 学习通作业抓取器（单文件 / 纯接口 / 无浏览器）
 
 流程：
-  登录（二选一）：
+  登录（二选一，登录态会缓存到 .user_cache.json；下次直接复用，--no-cache 强制重登）：
     A. 账号密码 ──AES──> passport2.chaoxing.com/fanyalogin
     B. 扫码     ──/refreshQRCode → /createqr → 轮询 /getauthstatus/v2
   拿到 cookie ──>
@@ -232,6 +232,94 @@ def check_login(s: requests.Session) -> bool:
         return False
 
 
+# ─────────────────────── 登录态缓存 ───────────────────────
+def _cookies_to_list(jar) -> list:
+    return [{"name": c.name, "value": c.value, "domain": c.domain,
+             "path": c.path, "secure": bool(c.secure), "expires": c.expires}
+            for c in jar]
+
+
+def _cookies_from_list(items: list) -> requests.cookies.RequestsCookieJar:
+    jar = requests.cookies.RequestsCookieJar()
+    for it in items or []:
+        if not it.get("name"):
+            continue
+        jar.set_cookie(requests.cookies.create_cookie(
+            name=it["name"], value=it.get("value", ""),
+            domain=it.get("domain") or None,
+            path=it.get("path") or "/",
+            secure=bool(it.get("secure")),
+            expires=it.get("expires"),
+        ))
+    return jar
+
+
+def load_session_cache(path: str):
+    """从缓存文件恢复 Session；返回 (session | None, meta)。"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return None, {}
+    except (OSError, ValueError) as e:
+        print(f"      ! 读缓存失败（{path}），忽略：{e}")
+        return None, {}
+    if not (data.get("cookies") or []):
+        return None, {}
+    s = requests.Session()
+    s.headers.update({"User-Agent": UA})
+    s.cookies = _cookies_from_list(data["cookies"])
+    meta = data.get("meta") or {}
+    meta.setdefault("savedAt", data.get("savedAt"))
+    return s, meta
+
+
+def save_session_cache(path: str, s: requests.Session, meta: dict) -> None:
+    """登录成功后保存 cookie；权限 600（含登录凭证，勿外传）。"""
+    data = {"version": 1,
+            "savedAt": datetime.now().isoformat(timespec="seconds"),
+            "meta": meta,
+            "cookies": _cookies_to_list(s.cookies)}
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except OSError as e:
+        print(f"      ! 写缓存失败（{e}），本次不保存")
+
+
+def ensure_login(args):
+    """优先复用缓存登录态；失效或 --no-cache 时重新登录并写回缓存。
+
+    返回 (session, user, method)。
+    """
+    method = "qr" if args.qr else "password"
+    user = ""
+    s = None
+    if not args.no_cache:
+        s, meta = load_session_cache(args.cache)
+        if s is not None and check_login(s):
+            user = meta.get("user") or ""
+            method = meta.get("method") or method
+            print(f"      复用缓存登录态（{meta.get('savedAt', '?')} 保存；--no-cache 强制重登）")
+        else:
+            if s is not None:
+                print("      缓存登录态已失效，重新登录")
+            s = None
+    if s is None:
+        if args.qr:
+            s = login_qr(args.fid, qr_dir=args.qr_dir, timeout_s=args.qr_timeout)
+            user = "扫码登录"
+        else:
+            user = args.user or input("学习通手机号/超星号: ").strip()
+            pwd = args.passwd or getpass.getpass("学习通密码: ")
+            s = login(user, pwd, args.fid)
+        if not check_login(s):
+            sys.exit("登录态校验失败（账号或密码错误 / 二维码未确认）")
+        save_session_cache(args.cache, s, {"user": user, "fid": args.fid, "method": method})
+    return s, user, method
+
 # ─────────────────────────── 抓取 ───────────────────────────
 def fetch_notices(s: requests.Session, max_pages: int = 50) -> tuple[list, dict]:
     """拉收件箱通知，返回 (notices, stats)。
@@ -377,6 +465,10 @@ CONFIG_HEADER = """# 学习通课程清单：需要抓取的课程保留一行�
 # 按行精确匹配课程名；空行忽略。
 """
 CONFIG_DEFAULT = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".config")
+
+# 登录态缓存：登录成功后把 cookie 存盘，下次直接复用，免重复扫码。
+# 缓存含登录凭证，文件权限 600，已加入 .gitignore。
+CACHE_DEFAULT = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".user_cache.json")
 
 # 作业行：<li onclick="goTask(this);" data="...任务页..."> ... </li>
 WORK_LI_RE = re.compile(r'(<li\b[^>]*\bonclick="goTask\(this\);"[^>]*>)(.*?)</li>', re.S)
@@ -600,6 +692,10 @@ def main():
                     help="逗号分隔的课程名（精确优先，找不到再按包含匹配）；不填=读 .config，all=全部课程")
     ap.add_argument("--config", default=CONFIG_DEFAULT,
                     help="课程配置文件（默认脚本目录下 .config；不存在会自动创建并填入全部课程）")
+    ap.add_argument("--cache", default=CACHE_DEFAULT,
+                    help="登录态缓存文件（默认脚本目录下 .user_cache.json；不存在则登录后写入）")
+    ap.add_argument("--no-cache", action="store_true",
+                    help="不使用缓存，强制重新扫码/输密码登录")
     ap.add_argument("-o", "--out", default="output/assignments.json", help="输出 JSON 路径（默认 output/assignments.json）")
     # 兼容旧参数：本路径的状态直接来自作业列表页，--no-status 已无意义
     ap.add_argument("--with-status", dest="status", action="store_true", default=True, help=argparse.SUPPRESS)
@@ -608,15 +704,7 @@ def main():
     args = ap.parse_args()
 
     print("[1/4] 登录中 …")
-    if args.qr:
-        s = login_qr(args.fid, qr_dir=args.qr_dir, timeout_s=args.qr_timeout)
-        user = "扫码登录"
-    else:
-        user = args.user or input("学习通手机号/超星号: ").strip()
-        pwd = args.passwd or getpass.getpass("学习通密码: ")
-        s = login(user, pwd, args.fid)
-    if not check_login(s):
-        sys.exit("登录态校验失败（账号或密码错误 / 二维码未确认）")
+    s, user, method = ensure_login(args)
     print("      登录成功")
 
     print("[2/4] 获取课程列表 …")
@@ -671,7 +759,7 @@ def main():
             "fetchedAt": datetime.now().isoformat(timespec="seconds"),
             "account": ("qr" if user == "扫码登录"
                         else (user[:3] + "****" + user[-2:] if len(user) > 5 else "****")),
-            "loginMethod": "qr" if args.qr else "password",
+            "loginMethod": method,
             "fid": args.fid,
             "courseCount": len(courses),
             "scannedCourses": [
